@@ -9,12 +9,12 @@ param (
 
 # Function to display help
 function Show-Help {
-    "Usage: .\cleanup_script.ps1 [-All] [-StandardPython] [-Anaconda] [-Mambaforge] [-Help]"
-    "  -All: Remove all Python distributions."
-    "  -StandardPython: Remove standard Python distribution."
-    "  -Anaconda: Remove Anaconda distribution."
-    "  -Mambaforge: Remove Mambaforge distribution."
-    "  -Help: Show this help message."
+    Write-Host "Usage: .\cleanup_script.ps1 [-All] [-StandardPython] [-Anaconda] [-Mambaforge] [-Help]"
+    Write-Host "  -All: Remove all Python distributions."
+    Write-Host "  -StandardPython: Remove standard Python distribution."
+    Write-Host "  -Anaconda: Remove Anaconda distribution."
+    Write-Host "  -Mambaforge: Remove Mambaforge distribution."
+    Write-Host "  -Help: Show this help message."
     exit
 }
 
@@ -34,14 +34,10 @@ if (-not ($All -or $StandardPython -or $Anaconda -or $Mambaforge -or $Help)) {
 }
 
 # Function to check if the script is running as an administrator
-function Check-Admin {
-    if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
-    {
-        # Relaunch the script with administrator rights
-        $arguments = "& '" + $myinvocation.mycommand.definition + "' " + (Build-ArgumentList)
-        Start-Process powershell -Verb runAs -ArgumentList $arguments
-        exit
-    }
+function Test-Administrator {
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($currentUser)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 # Function to build argument list from the script's parameters
@@ -55,92 +51,255 @@ function Build-ArgumentList {
 }
 
 # Request elevation if required
-Check-Admin
+if (-not (Test-Administrator)) {
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$($MyInvocation.MyCommand.Definition)`" $(Build-ArgumentList)"
+    Start-Process powershell -Verb RunAs -ArgumentList $arguments
+    exit
+}
 
-# PowerShell Script for Aggressive Removal of Python, Anaconda, and Mambaforge with Registry Backup
+Write-Host "=== Python Environment Cleanup Script ===" -ForegroundColor Cyan
+Write-Host "Running with Administrator privileges..." -ForegroundColor Green
+Write-Host ""
+
+# Create backup directory
+$timestamp = Get-Date -Format "yyyyMMddHHmmss"
+$backupDirectory = "$env:USERPROFILE\Desktop\PythonCleanupBackup_$timestamp"
+if (-not (Test-Path $backupDirectory)) {
+    New-Item -ItemType Directory -Path $backupDirectory | Out-Null
+    Write-Host "Created backup directory: $backupDirectory" -ForegroundColor Green
+}
+
+# Backup current PATH variables before any modifications
+Write-Host "`nBacking up PATH environment variables..." -ForegroundColor Yellow
+$userPath = [System.Environment]::GetEnvironmentVariable('PATH', 'User')
+$machinePath = [System.Environment]::GetEnvironmentVariable('PATH', 'Machine')
+
+$userPath | Out-File "$backupDirectory\PATH_User_Backup.txt"
+$machinePath | Out-File "$backupDirectory\PATH_Machine_Backup.txt"
+Write-Host "PATH backups saved to backup directory" -ForegroundColor Green
+
+# Backup other environment variables
+Write-Host "`nBacking up Python-related environment variables..." -ForegroundColor Yellow
+$envVarsToBackup = @('PYTHONPATH', 'CONDA_PREFIX', 'MAMBA_ROOT_PREFIX', 'MAMBA_EXE', 'PYTHONHOME')
+$envBackup = @{}
+foreach ($var in $envVarsToBackup) {
+    $userVal = [System.Environment]::GetEnvironmentVariable($var, 'User')
+    $machineVal = [System.Environment]::GetEnvironmentVariable($var, 'Machine')
+    if ($userVal -or $machineVal) {
+        $envBackup[$var] = @{User = $userVal; Machine = $machineVal}
+    }
+}
+$envBackup | ConvertTo-Json | Out-File "$backupDirectory\EnvironmentVariables_Backup.json"
 
 # Function to check if Chocolatey is installed
-function Is-ChocolateyInstalled {
+function Test-ChocolateyInstalled {
     $chocoPath = Get-Command "choco" -ErrorAction SilentlyContinue
-    return $chocoPath -ne $null
+    return $null -ne $chocoPath
 }
 
-# Uninstall Python and other distributions via Chocolatey if it's installed and selected
-if (Is-ChocolateyInstalled) {
+# Uninstall via Chocolatey if installed
+if (Test-ChocolateyInstalled) {
+    Write-Host "`nAttempting uninstall via Chocolatey..." -ForegroundColor Yellow
+    
     if ($All -or $StandardPython) {
-        choco uninstall python -y
-        Write-Host "Uninstalled Python via Chocolatey"
+        Write-Host "  Uninstalling Python via Chocolatey..."
+        choco uninstall python python3 python2 -y --all-versions 2>&1 | Out-Null
+        Write-Host "  Python uninstall via Chocolatey completed" -ForegroundColor Green
     }
     if ($All -or $Mambaforge) {
-        choco uninstall mambaforge -y
-        Write-Host "Uninstalled Mambaforge via Chocolatey"
+        Write-Host "  Uninstalling Mambaforge via Chocolatey..."
+        choco uninstall mambaforge -y 2>&1 | Out-Null
+        Write-Host "  Mambaforge uninstall via Chocolatey completed" -ForegroundColor Green
+    }
+    if ($All -or $Anaconda) {
+        Write-Host "  Uninstalling Anaconda via Chocolatey..."
+        choco uninstall anaconda3 anaconda2 miniconda miniconda3 -y 2>&1 | Out-Null
+        Write-Host "  Anaconda uninstall via Chocolatey completed" -ForegroundColor Green
+    }
+} else {
+    Write-Host "`nChocolatey not detected, skipping Chocolatey uninstall" -ForegroundColor Gray
+}
+
+# Function to uninstall via registry (faster than Win32_Product)
+function Uninstall-ViaRegistry {
+    param([string]$DisplayNamePattern)
+    
+    $uninstallKeys = @(
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    
+    foreach ($key in $uninstallKeys) {
+        Get-ItemProperty $key -ErrorAction SilentlyContinue | 
+            Where-Object { $_.DisplayName -match $DisplayNamePattern } |
+            ForEach-Object {
+                if ($_.UninstallString) {
+                    Write-Host "  Found: $($_.DisplayName)"
+                    try {
+                        $uninstallString = $_.UninstallString
+                        if ($uninstallString -match 'MsiExec\.exe') {
+                            $productCode = $_.PSChildName
+                            Start-Process "msiexec.exe" -ArgumentList "/x $productCode /qn /norestart" -Wait -NoNewWindow
+                        } elseif ($uninstallString -match '\.exe') {
+                            $exePath = ($uninstallString -replace '"', '').Trim()
+                            if (Test-Path $exePath) {
+                                Start-Process $exePath -ArgumentList "/S", "/uninstall" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+                            }
+                        }
+                        Write-Host "    Uninstalled: $($_.DisplayName)" -ForegroundColor Green
+                    } catch {
+                        Write-Host "    Failed to uninstall: $($_.DisplayName)" -ForegroundColor Red
+                    }
+                }
+            }
     }
 }
 
-# Function to backup and remove a registry key
-function BackupAndRemove-RegistryKey {
+# Uninstall applications
+Write-Host "`nUninstalling Python distributions via Windows Installer..." -ForegroundColor Yellow
+
+if ($All -or $StandardPython) {
+    Write-Host "  Searching for Python installations..."
+    Uninstall-ViaRegistry -DisplayNamePattern "Python [0-9]"
+}
+if ($All -or $Anaconda) {
+    Write-Host "  Searching for Anaconda installations..."
+    Uninstall-ViaRegistry -DisplayNamePattern "(Anaconda|Miniconda)"
+}
+if ($All -or $Mambaforge) {
+    Write-Host "  Searching for Mambaforge installations..."
+    Uninstall-ViaRegistry -DisplayNamePattern "Mambaforge"
+}
+
+# Remove directories
+Write-Host "`nRemoving Python-related directories..." -ForegroundColor Yellow
+$pathsToRemove = @(
+    "$env:LOCALAPPDATA\Programs\Python",
+    "$env:USERPROFILE\Anaconda3",
+    "$env:USERPROFILE\anaconda3",
+    "$env:USERPROFILE\Miniconda3",
+    "$env:USERPROFILE\miniconda3",
+    "$env:ProgramFiles\Python",
+    "$env:ProgramFiles\Anaconda3",
+    "$env:ProgramFiles(x86)\Python",
+    "$env:ProgramFiles(x86)\Anaconda3",
+    "$env:USERPROFILE\Mambaforge",
+    "$env:ProgramFiles\Mambaforge",
+    "$env:USERPROFILE\.conda",
+    "$env:USERPROFILE\.condarc"
+)
+
+foreach ($path in $pathsToRemove) {
+    if (Test-Path $path) {
+        try {
+            Remove-Item -Recurse -Force $path -ErrorAction Stop
+            Write-Host "  Removed: $path" -ForegroundColor Green
+        } catch {
+            Write-Host "  Failed to remove: $path (may be in use)" -ForegroundColor Red
+        }
+    }
+}
+
+# Clean PATH environment variable (CRITICAL FIX)
+Write-Host "`nCleaning PATH environment variable..." -ForegroundColor Yellow
+$pathPatternsToRemove = @('Python', 'Anaconda', 'Mambaforge', 'conda', 'mamba', 'Miniconda')
+
+foreach ($scope in @('User', 'Machine')) {
+    $currentPath = [System.Environment]::GetEnvironmentVariable('PATH', $scope)
+    if ($currentPath) {
+        $pathEntries = $currentPath -split ';' | Where-Object { $_ -ne '' }
+        $originalCount = $pathEntries.Count
+        
+        $cleanedEntries = $pathEntries | Where-Object {
+            $entry = $_
+            $shouldKeep = $true
+            foreach ($pattern in $pathPatternsToRemove) {
+                if ($entry -match [regex]::Escape($pattern)) {
+                    $shouldKeep = $false
+                    Write-Host "  Removing from $scope PATH: $entry" -ForegroundColor Gray
+                    break
+                }
+            }
+            $shouldKeep
+        }
+        
+        $removedCount = $originalCount - $cleanedEntries.Count
+        if ($removedCount -gt 0) {
+            $newPath = $cleanedEntries -join ';'
+            [System.Environment]::SetEnvironmentVariable('PATH', $newPath, $scope)
+            Write-Host "  Cleaned $removedCount entries from $scope PATH" -ForegroundColor Green
+        } else {
+            Write-Host "  No Python-related entries found in $scope PATH" -ForegroundColor Gray
+        }
+    }
+}
+
+# Remove other Python-specific environment variables
+Write-Host "`nRemoving Python-specific environment variables..." -ForegroundColor Yellow
+$envVarsToRemove = @('PYTHONPATH', 'CONDA_PREFIX', 'MAMBA_ROOT_PREFIX', 'MAMBA_EXE', 'PYTHONHOME')
+
+foreach ($var in $envVarsToRemove) {
+    $userVal = [System.Environment]::GetEnvironmentVariable($var, 'User')
+    $machineVal = [System.Environment]::GetEnvironmentVariable($var, 'Machine')
+    
+    if ($userVal) {
+        [System.Environment]::SetEnvironmentVariable($var, $null, 'User')
+        Write-Host "  Removed $var from User scope" -ForegroundColor Green
+    }
+    if ($machineVal) {
+        [System.Environment]::SetEnvironmentVariable($var, $null, 'Machine')
+        Write-Host "  Removed $var from Machine scope" -ForegroundColor Green
+    }
+}
+
+# Function to backup and remove registry key
+function Backup-AndRemoveRegistryKey {
     param (
         [string]$KeyPath,
         [string]$BackupDirectory
     )
 
-    $timestamp = Get-Date -Format "yyyyMMddHHmmss"
-    $backupFileName = "$BackupDirectory\Backup_$(($KeyPath -replace '\\', '_'))_$timestamp.reg"
-
     if (Test-Path $KeyPath) {
-        reg export $KeyPath $backupFileName
-        Write-Host "Exported registry key to $backupFileName"
-        Remove-Item $KeyPath -Recurse
-        Write-Host "Removed registry key: $KeyPath"
-    }
-}
-
-# Uninstall Python, Anaconda, and Mambaforge using their uninstallers
-$appsToUninstall = @("Python", "Anaconda", "Mambaforge")
-foreach ($app in $appsToUninstall) {
-    if (($app -eq "Python" -and ($All -or $StandardPython)) -or 
-        ($app -eq "Anaconda" -and ($All -or $Anaconda)) -or 
-        ($app -eq "Mambaforge" -and ($All -or $Mambaforge))) {
-        $installedApps = Get-WmiObject -Class Win32_Product | Where-Object { $_.Name -like "*$app*" }
-        foreach ($installedApp in $installedApps) {
-            $installedApp.Uninstall()
-            Write-Host "Uninstalled $($installedApp.Name)"
+        $keyName = ($KeyPath -replace ':', '' -replace '\\', '_')
+        $backupFile = "$BackupDirectory\Registry_$keyName.reg"
+        
+        try {
+            $regPath = $KeyPath -replace 'HKCU:', 'HKEY_CURRENT_USER' -replace 'HKLM:', 'HKEY_LOCAL_MACHINE'
+            reg export $regPath $backupFile /y 2>&1 | Out-Null
+            Write-Host "  Backed up: $KeyPath" -ForegroundColor Gray
+            
+            Remove-Item $KeyPath -Recurse -Force -ErrorAction Stop
+            Write-Host "  Removed: $KeyPath" -ForegroundColor Green
+        } catch {
+            Write-Host "  Failed to process: $KeyPath" -ForegroundColor Red
         }
     }
 }
 
-# Remove Python, Anaconda, and Mambaforge directories
-$pathsToRemove = @("$env:LOCALAPPDATA\Programs\Python", "$env:USERPROFILE\Anaconda3", "$env:ProgramFiles\Python", "$env:ProgramFiles\Anaconda3", "$env:USERPROFILE\Mambaforge", "$env:ProgramFiles\Mambaforge")
-foreach ($path in $pathsToRemove) {
-    if (Test-Path $path) {
-        Remove-Item -Recurse -Force $path
-        Write-Host "Removed directory: $path"
-    }
-}
-
-# Remove environment variables related to Python, Anaconda, and Mambaforge
-$envVarsToRemove = @('PYTHONPATH', 'CONDA_PREFIX', 'PATH', 'MAMBA_ROOT_PREFIX', 'MAMBA_EXE')
-foreach ($var in $envVarsToRemove) {
-    [System.Environment]::SetEnvironmentVariable($var, $null, [System.EnvironmentVariableTarget]::User)
-    [System.Environment]::SetEnvironmentVariable($var, $null, [System.EnvironmentVariableTarget]::Machine)
-    Write-Host "Removed environment variable: $var"
-}
-
-# Backup and remove registry keys related to Python, Anaconda, and Mambaforge
+# Backup and remove registry keys
+Write-Host "`nBacking up and removing registry keys..." -ForegroundColor Yellow
 $registryKeysToRemove = @(
     'HKCU:\Software\Python',
     'HKLM:\Software\Python',
     'HKCU:\Software\Anaconda',
     'HKLM:\Software\Anaconda',
+    'HKCU:\Software\Continuum',
+    'HKLM:\Software\Continuum',
     'HKCU:\Software\Mambaforge',
     'HKLM:\Software\Mambaforge'
 )
-$backupDirectory = "$env:USERPROFILE\Desktop\PythonAnacondaMambaforgeRegistryBackups"
-if (-not (Test-Path $backupDirectory)) {
-    New-Item -ItemType Directory -Path $backupDirectory
-}
+
 foreach ($key in $registryKeysToRemove) {
-    BackupAndRemove-RegistryKey -KeyPath $key -BackupDirectory $backupDirectory
+    Backup-AndRemoveRegistryKey -KeyPath $key -BackupDirectory $backupDirectory
 }
 
-Write-Host "Python environment removal process completed. Registry backups stored at $backupDirectory. Please restart your system."
+# Summary
+Write-Host "`n=== Cleanup Complete ===" -ForegroundColor Cyan
+Write-Host "All backups have been saved to:" -ForegroundColor Green
+Write-Host "  $backupDirectory" -ForegroundColor White
+Write-Host "`nTo restore your original PATH if needed, see:" -ForegroundColor Yellow
+Write-Host "  PATH_User_Backup.txt" -ForegroundColor White
+Write-Host "  PATH_Machine_Backup.txt" -ForegroundColor White
+Write-Host "`nPlease restart your system for all changes to take effect." -ForegroundColor Cyan
+Write-Host ""
